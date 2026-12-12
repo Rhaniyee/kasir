@@ -65,6 +65,10 @@ details:last-child{border-bottom:0}
 summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-weight:600}
 .empty{color:var(--muted);text-align:center;padding:18px 6px}
 #zoomRow[hidden]{display:none}
+.seg{display:flex;gap:8px;margin-top:12px}
+.segbtn{flex:1;padding:10px;border-radius:10px;border:1.5px solid #4b6a73;background:transparent;color:#fff;font-weight:600;cursor:pointer}
+.segbtn[aria-pressed=true]{background:#fff;color:var(--ink);border-color:#fff}
+.segbtn:focus-visible{outline:3px solid var(--tag);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
 </style>
 </head>
@@ -101,9 +105,15 @@ summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-w
     <div class="total" id="totalBar">
       <div class="muted" style="color:#b9cfd4">Total</div>
       <div class="big" id="totalText">Rp0</div>
-      <label for="cash" style="color:#b9cfd4">Uang diterima (opsional)</label>
-      <input type="text" id="cash" inputmode="numeric" placeholder="0">
-      <div id="change" style="margin-top:6px;font-weight:600"></div>
+      <div class="seg" role="group" aria-label="Metode pembayaran">
+        <button type="button" class="segbtn" data-pay="tunai" aria-pressed="true">Tunai</button>
+        <button type="button" class="segbtn" data-pay="qris" aria-pressed="false">QRIS</button>
+      </div>
+      <div id="cashWrap">
+        <label for="cash" style="color:#b9cfd4">Uang diterima (opsional)</label>
+        <input type="text" id="cash" inputmode="numeric" placeholder="0">
+        <div id="change" style="margin-top:6px;font-weight:600"></div>
+      </div>
       <button class="btn" id="checkout">Selesai &amp; simpan transaksi</button>
     </div>
   </section>
@@ -257,10 +267,10 @@ async function startScan() {
     useBarCodeDetectorIfSupported: true,
     verbose: false
   });
-  const cfg = { fps: 10, qrbox: { width: 280, height: 140 } };
+  const cfg = { fps: 15 }; // tanpa kotak qrbox: seluruh gambar dipindai, barcode kecil lebih mudah terbaca
   try {
     await scanner.start({ facingMode: 'environment' }, Object.assign({}, cfg, {
-      videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, advanced: [{ focusMode: 'continuous' }] }
+      videoConstraints: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, advanced: [{ focusMode: 'continuous' }] }
     }), onScan, () => {});
     scanning = true;
   } catch (e1) {
@@ -287,7 +297,9 @@ function setupZoom() {
     if (caps && caps.zoom) {
       const z = $('#zoom');
       z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
-      z.value = (scanner.getRunningTrackSettings() || {}).zoom || caps.zoom.min;
+      const start = Math.min(caps.zoom.max, Math.max(caps.zoom.min, 2));
+      z.value = start;
+      scanner.applyVideoConstraints({ advanced: [{ zoom: start }] }).catch(() => {});
       $('#zoomRow').hidden = false;
       return;
     }
@@ -407,14 +419,23 @@ $('#cart').addEventListener('click', (e) => {
 });
 $('#clearCart').onclick = () => { if (db.cart.length && confirm('Kosongkan keranjang?')) { db.cart = []; save(); renderCart(); } };
 $('#cash').addEventListener('input', updateChange);
+let payMethod = 'tunai';
+function setPay(m) {
+  payMethod = m;
+  document.querySelectorAll('.segbtn').forEach((b) => b.setAttribute('aria-pressed', b.dataset.pay === m));
+  $('#cashWrap').hidden = m === 'qris';
+  if (m === 'qris') $('#cash').value = '';
+  updateChange();
+}
+document.querySelectorAll('.segbtn').forEach((b) => (b.onclick = () => setPay(b.dataset.pay)));
 $('#checkout').onclick = () => {
   const lines = cartLines(); if (!lines.length) return;
   const total = cartTotal(), cash = digits($('#cash').value);
   db.history.unshift({
-    id: Date.now(), time: Date.now(), total, cash: cash || null,
+    id: Date.now(), time: Date.now(), total, method: payMethod, cash: payMethod === 'tunai' ? (cash || null) : null,
     items: lines.map((l) => ({ code: l.code, name: l.name, price: l.price, qty: l.qty }))
   });
-  db.cart = []; $('#cash').value = '';
+  db.cart = []; $('#cash').value = ''; setPay('tunai');
   save(); renderCart();
   toast('Transaksi tersimpan: ' + rp(total));
 };
@@ -499,13 +520,16 @@ $('#importFile').addEventListener('change', (e) => {
 function renderRiwayat() {
   const today = dayKey(Date.now());
   const t = db.history.filter((h) => dayKey(h.time) === today);
-  $('#todayCard').innerHTML = `<h2>Hari ini</h2><div class="row between"><div><div class="muted">${t.length} transaksi</div><div style="font-size:26px;font-weight:800">${rp(t.reduce((s, h) => s + h.total, 0))}</div></div></div>`;
+  const sum = (arr) => arr.reduce((s, h) => s + h.total, 0);
+  const tunai = t.filter((h) => h.method !== 'qris'), qris = t.filter((h) => h.method === 'qris');
+  $('#todayCard').innerHTML = `<h2>Hari ini</h2><div class="muted">${t.length} transaksi</div><div style="font-size:26px;font-weight:800">${rp(sum(t))}</div>
+    <div class="row" style="margin-top:8px;gap:16px;flex-wrap:wrap"><span class="muted">Tunai: <b>${rp(sum(tunai))}</b> (${tunai.length})</span><span class="muted">QRIS: <b>${rp(sum(qris))}</b> (${qris.length})</span></div>`;
   if (!db.history.length) { $('#historyList').innerHTML = '<div class="empty">Belum ada transaksi.</div>'; return; }
   let out = '', lastDay = '';
   db.history.slice(0, 200).forEach((h) => {
     const k = dayKey(h.time);
     if (k !== lastDay) { out += `<div class="muted" style="margin-top:12px;font-weight:600">${fmtDate(h.time)}</div>`; lastDay = k; }
-    out += `<details><summary><span>${fmtTime(h.time)} · ${h.items.reduce((s, i) => s + i.qty, 0)} barang</span><span class="price">${rp(h.total)}</span></summary>
+    out += `<details><summary><span>${fmtTime(h.time)} · ${h.items.reduce((s, i) => s + i.qty, 0)} barang · ${h.method === 'qris' ? 'QRIS' : 'Tunai'}</span><span class="price">${rp(h.total)}</span></summary>
       <ul class="list">${h.items.map((i) => `<li><span>${esc(i.name)} <span class="muted">${i.qty} × ${rp(i.price)}</span></span><b>${rp(i.price * i.qty)}</b></li>`).join('')}</ul></details>`;
   });
   $('#historyList').innerHTML = out;
@@ -515,8 +539,8 @@ function exportCsv(onlyToday) {
   const list = onlyToday ? db.history.filter((h) => dayKey(h.time) === today) : db.history;
   if (!list.length) { toast('Belum ada transaksi untuk diunduh'); return; }
   const q = (v) => '"' + String(v).replace(/"/g, '""') + '"';
-  const rows = [['Waktu', 'Barcode', 'Nama', 'Harga', 'Jumlah', 'Subtotal'].join(',')];
-  list.forEach((h) => h.items.forEach((i) => rows.push([q(new Date(h.time).toLocaleString('id-ID')), q(i.code), q(i.name), i.price, i.qty, i.price * i.qty].join(','))));
+  const rows = [['Waktu', 'Barcode', 'Nama', 'Harga', 'Jumlah', 'Subtotal', 'Metode'].join(',')];
+  list.forEach((h) => h.items.forEach((i) => rows.push([q(new Date(h.time).toLocaleString('id-ID')), q(i.code), q(i.name), i.price, i.qty, i.price * i.qty, q(h.method === 'qris' ? 'QRIS' : 'Tunai')].join(','))));
   const tgl = new Date().toLocaleDateString('sv-SE');
   download('penjualan-' + (onlyToday ? 'hari-ini-' : 'semua-') + tgl + '.csv', '\ufeff' + rows.join('\n'), 'text/csv');
 }
