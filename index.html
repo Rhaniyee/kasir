@@ -64,6 +64,7 @@ details{border-bottom:1px solid var(--line);padding:10px 0}
 details:last-child{border-bottom:0}
 summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-weight:600}
 .empty{color:var(--muted);text-align:center;padding:18px 6px}
+#zoomRow[hidden]{display:none}
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
 </style>
 </head>
@@ -82,7 +83,8 @@ summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-w
       <button class="btn small" id="scanBtn">Nyalakan kamera</button>
     </div>
     <div id="reader"></div>
-    <p class="muted" id="scanHint" style="margin:8px 0 0">Arahkan kamera ke barcode di kemasan.</p>
+    <div id="zoomRow" class="row" style="margin-top:8px" hidden><label for="zoom" style="margin:0">Zoom</label><input type="range" id="zoom" style="flex:1" aria-label="Zoom kamera"></div>
+    <p class="muted" id="scanHint" style="margin:8px 0 0">Arahkan kamera ke barcode di kemasan. Ketuk layar kamera untuk fokus ulang.</p>
   </section>
 
   <!-- KASIR -->
@@ -143,9 +145,11 @@ summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-w
   <section id="tab-riwayat" hidden>
     <div class="card" id="todayCard"></div>
     <div class="card">
-      <div class="row between" style="margin-bottom:6px">
-        <h2 style="margin:0">Riwayat pembelian</h2>
-        <button class="btn ghost small" id="exportCsv">Unduh CSV</button>
+      <h2 style="margin-bottom:4px">Riwayat pembelian</h2>
+      <p class="muted" style="margin:0 0 10px">Riwayat disimpan <b>2 hari</b> (hari ini dan kemarin). Data yang lebih lama terhapus otomatis, jadi unduh dulu sebelum lewat.</p>
+      <div class="row" style="flex-wrap:wrap">
+        <button class="btn small" id="exportToday">Unduh hari ini</button>
+        <button class="btn ghost small" id="exportAll">Unduh semua</button>
       </div>
       <div id="historyList"></div>
     </div>
@@ -182,11 +186,19 @@ let db = { products: {}, history: [], cart: [] };
 let tab = 'kasir';
 let recent = [];
 
+const KEEP_DAYS = 2; // hari ini + kemarin
+function prune() {
+  const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (KEEP_DAYS - 1));
+  const before = db.history.length;
+  db.history = db.history.filter((h) => h.time >= d.getTime());
+  return before - db.history.length;
+}
 function load() {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) db = Object.assign({ products: {}, history: [], cart: [] }, JSON.parse(raw));
   } catch (e) { console.error(e); }
+  if (prune()) save();
 }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -245,20 +257,50 @@ async function startScan() {
     useBarCodeDetectorIfSupported: true,
     verbose: false
   });
+  const cfg = { fps: 10, qrbox: { width: 280, height: 140 } };
   try {
-    await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 280, height: 140 } }, onScan, () => {});
+    await scanner.start({ facingMode: 'environment' }, Object.assign({}, cfg, {
+      videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, advanced: [{ focusMode: 'continuous' }] }
+    }), onScan, () => {});
     scanning = true;
-  } catch (e) {
-    toast('Kamera tidak bisa dibuka. Izinkan akses kamera di browser.');
-    console.error(e);
+  } catch (e1) {
+    try {
+      await scanner.start({ facingMode: 'environment' }, cfg, onScan, () => {});
+      scanning = true;
+    } catch (e) {
+      toast('Kamera tidak bisa dibuka. Izinkan akses kamera di browser.');
+      console.error(e);
+    }
   }
+  if (scanning) setupZoom();
   updateScanBtn();
 }
 async function stopScan() {
   if (scanner && scanning) { try { await scanner.stop(); } catch (e) {} }
   scanning = false;
+  $('#zoomRow').hidden = true;
   updateScanBtn();
 }
+function setupZoom() {
+  try {
+    const caps = scanner.getRunningTrackCapabilities();
+    if (caps && caps.zoom) {
+      const z = $('#zoom');
+      z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
+      z.value = (scanner.getRunningTrackSettings() || {}).zoom || caps.zoom.min;
+      $('#zoomRow').hidden = false;
+      return;
+    }
+  } catch (e) {}
+  $('#zoomRow').hidden = true;
+}
+$('#zoom').addEventListener('input', (e) => {
+  try { scanner.applyVideoConstraints({ advanced: [{ zoom: parseFloat(e.target.value) }] }); } catch (err) {}
+});
+$('#reader').addEventListener('click', () => {
+  if (!scanning) return;
+  try { scanner.applyVideoConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (err) {}
+});
 function updateScanBtn() {
   $('#scanBtn').textContent = scanning ? 'Matikan kamera' : 'Nyalakan kamera';
   $('#scanHint').hidden = scanning;
@@ -447,7 +489,7 @@ $('#importFile').addEventListener('change', (e) => {
       const d = JSON.parse(r.result);
       if (!d.products || !d.history) throw new Error('format salah');
       if (!confirm('Ganti semua data sekarang dengan isi file cadangan ini?')) return;
-      db = Object.assign({ products: {}, history: [], cart: [] }, d); save(); render(); toast('Data dipulihkan');
+      db = Object.assign({ products: {}, history: [], cart: [] }, d); prune(); save(); render(); toast('Data dipulihkan');
     } catch (err) { toast('File cadangan tidak valid'); }
   };
   r.readAsText(f); e.target.value = '';
@@ -468,12 +510,18 @@ function renderRiwayat() {
   });
   $('#historyList').innerHTML = out;
 }
-$('#exportCsv').onclick = () => {
-  const q = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+function exportCsv(onlyToday) {
+  const today = dayKey(Date.now());
+  const list = onlyToday ? db.history.filter((h) => dayKey(h.time) === today) : db.history;
+  if (!list.length) { toast('Belum ada transaksi untuk diunduh'); return; }
+  const q = (v) => '"' + String(v).replace(/"/g, '""') + '"';
   const rows = [['Waktu', 'Barcode', 'Nama', 'Harga', 'Jumlah', 'Subtotal'].join(',')];
-  db.history.forEach((h) => h.items.forEach((i) => rows.push([q(new Date(h.time).toLocaleString('id-ID')), q(i.code), q(i.name), i.price, i.qty, i.price * i.qty].join(','))));
-  download('riwayat-pembelian.csv', rows.join('\n'), 'text/csv');
-};
+  list.forEach((h) => h.items.forEach((i) => rows.push([q(new Date(h.time).toLocaleString('id-ID')), q(i.code), q(i.name), i.price, i.qty, i.price * i.qty].join(','))));
+  const tgl = new Date().toLocaleDateString('sv-SE');
+  download('penjualan-' + (onlyToday ? 'hari-ini-' : 'semua-') + tgl + '.csv', '\ufeff' + rows.join('\n'), 'text/csv');
+}
+$('#exportToday').onclick = () => exportCsv(true);
+$('#exportAll').onclick = () => exportCsv(false);
 
 /* ---------- Render & init ---------- */
 function render() {
@@ -485,6 +533,7 @@ function render() {
 document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
 $('#scanBtn').onclick = () => (scanning ? stopScan() : startScan());
 
+document.addEventListener('visibilitychange', () => { if (!document.hidden && prune()) { save(); render(); } });
 load();
 showTab('kasir');
 </script>
