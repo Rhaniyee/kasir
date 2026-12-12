@@ -64,7 +64,7 @@ details{border-bottom:1px solid var(--line);padding:10px 0}
 details:last-child{border-bottom:0}
 summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-weight:600}
 .empty{color:var(--muted);text-align:center;padding:18px 6px}
-#zoomRow[hidden]{display:none}
+#zoomRow[hidden],#camTools[hidden]{display:none}
 .seg{display:flex;gap:8px;margin-top:12px}
 .segbtn{flex:1;padding:10px;border-radius:10px;border:1.5px solid #4b6a73;background:transparent;color:#fff;font-weight:600;cursor:pointer}
 .segbtn[aria-pressed=true]{background:#fff;color:var(--ink);border-color:#fff}
@@ -88,6 +88,10 @@ summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px;font-w
     </div>
     <div id="reader"></div>
     <div id="zoomRow" class="row" style="margin-top:8px" hidden><label for="zoom" style="margin:0">Zoom</label><input type="range" id="zoom" style="flex:1" aria-label="Zoom kamera"></div>
+    <div id="camTools" class="row" style="margin-top:8px;flex-wrap:wrap" hidden>
+      <button class="btn ghost small" id="refocus">Fokus ulang</button>
+      <button class="btn ghost small" id="torchBtn" hidden>Lampu: mati</button>
+    </div>
     <p class="muted" id="scanHint" style="margin:8px 0 0">Arahkan kamera ke barcode di kemasan. Ketuk layar kamera untuk fokus ulang.</p>
   </section>
 
@@ -267,10 +271,10 @@ async function startScan() {
     useBarCodeDetectorIfSupported: true,
     verbose: false
   });
-  const cfg = { fps: 15 }; // tanpa kotak qrbox: seluruh gambar dipindai, barcode kecil lebih mudah terbaca
+  const cfg = { fps: 10, qrbox: { width: 280, height: 140 } };
   try {
     await scanner.start({ facingMode: 'environment' }, Object.assign({}, cfg, {
-      videoConstraints: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, advanced: [{ focusMode: 'continuous' }] }
+      videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, advanced: [{ focusMode: 'continuous' }] }
     }), onScan, () => {});
     scanning = true;
   } catch (e1) {
@@ -282,37 +286,61 @@ async function startScan() {
       console.error(e);
     }
   }
-  if (scanning) setupZoom();
+  if (scanning) setupCam();
   updateScanBtn();
 }
 async function stopScan() {
   if (scanner && scanning) { try { await scanner.stop(); } catch (e) {} }
   scanning = false;
-  $('#zoomRow').hidden = true;
+  $('#zoomRow').hidden = true; $('#camTools').hidden = true; torchOn = false;
   updateScanBtn();
 }
-function setupZoom() {
+let curZoom = null, hasZoom = false, hasTorch = false, torchOn = false;
+// Tiap pengaturan dikirim terpisah: kalau HP tidak mendukung salah satunya, yang lain tetap jalan.
+function camApply(focusMode) {
+  const adv = [];
+  if (hasZoom && curZoom != null) adv.push({ zoom: curZoom });
+  if (hasTorch) adv.push({ torch: torchOn });
+  adv.push({ focusMode: focusMode || 'continuous' });
+  return scanner.applyVideoConstraints({ advanced: adv });
+}
+function setupCam() {
+  hasZoom = false; hasTorch = false; torchOn = false; curZoom = null;
   try {
-    const caps = scanner.getRunningTrackCapabilities();
-    if (caps && caps.zoom) {
+    const caps = scanner.getRunningTrackCapabilities() || {};
+    if (caps.zoom) {
       const z = $('#zoom');
       z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
-      const start = Math.min(caps.zoom.max, Math.max(caps.zoom.min, 2));
-      z.value = start;
-      scanner.applyVideoConstraints({ advanced: [{ zoom: start }] }).catch(() => {});
-      $('#zoomRow').hidden = false;
-      return;
+      curZoom = caps.zoom.min; z.value = curZoom; hasZoom = true;
     }
+    hasTorch = !!caps.torch;
   } catch (e) {}
-  $('#zoomRow').hidden = true;
+  $('#zoomRow').hidden = !hasZoom;
+  $('#torchBtn').hidden = !hasTorch;
+  $('#torchBtn').textContent = 'Lampu: mati';
+  $('#camTools').hidden = false;
+}
+async function refocus() {
+  if (!scanning) return;
+  toast('Fokus ulang…');
+  try {
+    await camApply('single-shot');
+    setTimeout(() => { camApply('continuous').catch(() => {}); }, 700);
+  } catch (e) {
+    try { await camApply('continuous'); } catch (e2) {}
+  }
 }
 $('#zoom').addEventListener('input', (e) => {
-  try { scanner.applyVideoConstraints({ advanced: [{ zoom: parseFloat(e.target.value) }] }); } catch (err) {}
+  curZoom = parseFloat(e.target.value);
+  camApply().catch(() => {});
 });
-$('#reader').addEventListener('click', () => {
-  if (!scanning) return;
-  try { scanner.applyVideoConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (err) {}
-});
+$('#reader').addEventListener('click', refocus);
+$('#refocus').onclick = refocus;
+$('#torchBtn').onclick = () => {
+  torchOn = !torchOn;
+  $('#torchBtn').textContent = 'Lampu: ' + (torchOn ? 'nyala' : 'mati');
+  camApply().catch(() => {});
+};
 function updateScanBtn() {
   $('#scanBtn').textContent = scanning ? 'Matikan kamera' : 'Nyalakan kamera';
   $('#scanHint').hidden = scanning;
